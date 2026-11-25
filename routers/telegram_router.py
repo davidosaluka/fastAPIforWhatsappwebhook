@@ -1204,11 +1204,9 @@ async def handle_telegram_callback(callback_query: Dict[str, Any], db: AsyncSess
         except ValueError:
             fare_formatted = f"₦{fare_display}"
 
-        # Clean meal details: strip individual pack/item prices for rider checklist
-        raw_desc = order.package_description or ""
-        clean_desc = re.sub(r'^Food Order from [^|]+ \|\s*', '', raw_desc)
-        clean_desc = re.sub(r'\s*[-–—]\s*[₦N]?[\d,]+(?=\s*(?:\n|$))', '', clean_desc)
-        clean_desc = re.sub(r'\s*\([₦N]?[\d,]+\)', '', clean_desc)
+        # Clean meal details: format each item vertically on its own line without prices for rider checklist
+        from services.telegram_service import format_order_items_vertically
+        clean_desc = format_order_items_vertically(order.package_description or "", include_prices=False)
 
         is_paid = (getattr(order, "payment_status", "pending_payment") == "paid")
         if is_paid:

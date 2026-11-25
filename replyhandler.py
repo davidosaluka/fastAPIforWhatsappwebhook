@@ -61,23 +61,28 @@ FLOW_ORDER_DETAILS_ID = os.getenv("FLOW_ORDER_DETAILS_ID", "") # Flow opened by 
 
 _chat_memory: dict[str, list[dict]] = {}
 
-MAX_HISTORY = 10  # number of message turns (user + assistant) to keep
+MAX_HISTORY = 16  # number of message turns (user + assistant) to keep
 
 
-
+def _chat_memory_key(sender_wa_number: str) -> str:
+    return normalize_phone_number(sender_wa_number) or str(sender_wa_number or "").strip()
 
 
 def get_user_chat_memory(sender_wa_number: str) -> list[dict]:
 
     """Return the stored conversation history for a given WhatsApp number."""
 
-    return list(_chat_memory.get(sender_wa_number, []))
+    return list(_chat_memory.get(_chat_memory_key(sender_wa_number), []))
+
 
 def add_user_chat_memory(sender_wa_number: str, role: str, content: str) -> None:
 
     """Append a new turn to the user's conversation history, trimming if over MAX_HISTORY."""
 
-    history = _chat_memory.setdefault(sender_wa_number, [])
+    key = _chat_memory_key(sender_wa_number)
+    if not key or not content:
+        return
+    history = _chat_memory.setdefault(key, [])
 
     history.append({"role": role, "content": content})
 
@@ -85,7 +90,7 @@ def add_user_chat_memory(sender_wa_number: str, role: str, content: str) -> None
 
     if len(history) > MAX_HISTORY:
 
-        _chat_memory[sender_wa_number] = history[-MAX_HISTORY:]
+        _chat_memory[key] = history[-MAX_HISTORY:]
 
 
 
@@ -545,6 +550,7 @@ async def _send_interactive_buttons(
 ):
     """Dispatches a native WhatsApp interactive reply-button message with plain-text fallback."""
     target_number = normalize_phone_number(sender_wa_number) or sender_wa_number
+    add_user_chat_memory(sender_wa_number, "assistant", f"[{header_text}] {body_text}")
     headers = {
         "Authorization": f"Bearer {auth}",
         "Content-Type": "application/json",
@@ -934,7 +940,7 @@ async def send_food_order_flow(sender_wa_number: str, auth: str, graph_url: str,
     saved_phone = sender_wa_number
 
     try:
-        from routers.flow_endpoint import resolve_customer_details
+        from routers.flow_endpoint import resolve_customer_details, is_valid_delivery_address
         if db:
             is_reg, name, addr, phone = await resolve_customer_details(sender_wa_number, db)
         else:
@@ -948,6 +954,7 @@ async def send_food_order_flow(sender_wa_number: str, auth: str, graph_url: str,
             saved_phone = phone
     except Exception as e:
         print(f"Error resolving customer details in send_food_order_flow: {e}")
+        from routers.flow_endpoint import is_valid_delivery_address
 
     flow_token = {
         "action": "food_order_address",
@@ -983,11 +990,7 @@ async def send_food_order_flow(sender_wa_number: str, auth: str, graph_url: str,
 
     message_body = f"{greeting}Please select your restaurant and confirm your delivery address to browse the menu and order 🛵💨{stock_notice_line}"
 
-    has_valid_saved_address = bool(
-        saved_address
-        and len(saved_address) >= 5
-        and saved_address.lower() not in ["customer address", "none", "null", "dropoff location", "undefined"]
-    )
+    has_valid_saved_address = is_valid_delivery_address(saved_address)
 
     if has_valid_saved_address:
         addr_greeting = f"Welcome back, *{customer_name}*! 🍲" if customer_name else "Welcome back! 🍲"
@@ -998,6 +1001,7 @@ async def send_food_order_flow(sender_wa_number: str, auth: str, graph_url: str,
         )
         if banner:
             address_display += f"\n\n{banner}"
+        target_screen = "CONFIRM_ADDRESS_SCREEN"
         target_data = {
             "has_saved_address": True,
             "saved_address": saved_address,
@@ -1006,13 +1010,8 @@ async def send_food_order_flow(sender_wa_number: str, auth: str, graph_url: str,
             "use_previous": "yes",
         }
     else:
-        target_data = {
-            "has_saved_address": False,
-            "saved_address": "New address",
-            "saved_phone": saved_phone or sender_wa_number or "08000000000",
-            "address_display": "Enter your delivery address below.",
-            "use_previous": "no",
-        }
+        target_screen = "RECOMMEND"
+        target_data = None
 
     await send_custom_flow(
         wa_number=sender_wa_number,
@@ -1021,7 +1020,7 @@ async def send_food_order_flow(sender_wa_number: str, auth: str, graph_url: str,
         header="Order Food 🍲",
         flow_id=flow_id,
         flow_cta="Select Address",
-        screen_name="CONFIRM_ADDRESS_SCREEN",
+        screen_name=target_screen,
         flow_action="navigate",
         flow_data=target_data,
         auth=auth,
@@ -1281,6 +1280,7 @@ async def send_food_catalog_menu(sender_wa_number: str, auth: str, graph_url: st
 async def send_custom_message(sender_wa_number, message, auth, graph_url):
 
     target_number = normalize_phone_number(sender_wa_number) or sender_wa_number
+    add_user_chat_memory(sender_wa_number, "assistant", message)
 
     req_body = {
 
@@ -1385,6 +1385,7 @@ async def send_image(sender_wa_number, auth, graph_url, image_id):
 async def send_custom_flow(wa_number, flow_token, message, header, flow_id, flow_cta, screen_name, auth, graph_url, flow_action="navigate", mode=None, flow_data=None):
 
     target_number = normalize_phone_number(wa_number) or wa_number
+    add_user_chat_memory(wa_number, "assistant", f"[Sent Flow '{header}'] {message}")
 
     parameters = {
         "flow_message_version": "3",
@@ -2056,7 +2057,7 @@ async def get_active_order_for_customer_or_recipient(wa_number: str, db: AsyncSe
 
     if order:
 
-        if order.status == "confirmed" and order.sla_expires_by:
+        if order.status == "confirmed" and order.sla_expires_by and order.package_image_id != "FOOD_ORDER":
 
             sla_dt = order.sla_expires_by if order.sla_expires_by.tzinfo else order.sla_expires_by.replace(tzinfo=UTC)
 
@@ -2104,7 +2105,7 @@ async def get_active_ride(sender_wa_number: str, db: AsyncSession):
 
     if order:
 
-        if order.status == "confirmed" and order.sla_expires_by:
+        if order.status == "confirmed" and order.sla_expires_by and order.package_image_id != "FOOD_ORDER":
 
             sla_dt = order.sla_expires_by if order.sla_expires_by.tzinfo else order.sla_expires_by.replace(tzinfo=UTC)
 
@@ -4744,43 +4745,304 @@ async def delete_user_data(sender_wa_number: str, db: AsyncSession) -> bool:
 
 
 
-async def classify_message_intent(message_text: str) -> str:
+def _extract_order_number_from_text(text: str) -> str | None:
+    """Extract an order number like 2FY2AQA-1ZMTYGH or ORD-... from freeform text."""
+    if not text:
+        return None
+    match = re.search(r'\b([A-Z0-9]{5,10}-[A-Z0-9]{5,10}|ORD-[A-Z0-9-]+)\b', text.upper())
+    return match.group(1) if match else None
 
-    """Classifies user intent semantically using Groq JSON mode."""
+
+async def build_order_context_for_ai(sender_wa_number: str, db: AsyncSession) -> tuple[str, object | None]:
+    """
+    Build a rich, accurate order context string for the AI assistant and intent classifier.
+    Includes active food/parcel order details, or the most recent order if none is active.
+    """
+    order = await get_active_order_for_customer_or_recipient(sender_wa_number, db)
+    is_active = order is not None
+
+    if not order:
+        possible_numbers = get_phone_variants(sender_wa_number)
+        recent_res = await db.execute(
+            select(models.Orders)
+            .where(
+                (models.Orders.sender_wa_number.in_(possible_numbers)) |
+                (models.Orders.recipient_phone_number.in_(possible_numbers))
+            )
+            .order_by(models.Orders.created_at.desc())
+            .limit(1)
+        )
+        order = recent_res.scalars().first()
+
+    if not order:
+        return "No active or recent order.", None
+
+    order_type = "Food Order" if order.package_image_id == "FOOD_ORDER" else "Package Delivery"
+    prog = f", Progression: {order.delivery_progression_status}" if order.delivery_progression_status else ""
+    pay = f", Payment: {order.payment_status}" if getattr(order, "payment_status", None) else ""
+    total = f", Total: ₦{order.customer_initial_offered_price}" if order.customer_initial_offered_price else ""
+    pickup = f", Pickup/Restaurant: {order.pickup_location_name}" if order.pickup_location_name else ""
+    dropoff = f", Dropoff: {order.dropoff_location_name}" if order.dropoff_location_name else ""
+    rider = f", Rider: {order.rider_wa_number}" if order.rider_wa_number else ", Rider: Not yet assigned"
+    v_code = f", Verification Code: {order.verification_code}" if order.verification_code else ""
+    desc = (order.package_description or "").strip()
+    if len(desc) > 250:
+        desc = desc[:247] + "..."
+    items = f", Items/Details: {desc}" if desc else ""
+
+    prefix = "Active" if is_active else "Most recent"
+    ctx = f"{prefix} {order_type} #{order.order_number} (Status: {order.status}{prog}{pay}{total}{pickup}{dropoff}{rider}{v_code}{items})."
+    return ctx, (order if is_active else None)
+
+
+async def send_food_order_confirmation_with_cancel(
+    sender_wa_number: str,
+    receipt_msg: str,
+    order_number: str,
+    auth: str,
+    graph_url: str,
+):
+    """
+    Sends the Food Order Confirmation receipt with an interactive '❌ Cancel Order' button.
+    Falls back to plain text if the receipt is too long for an interactive button body (>1000 chars)
+    or if the interactive request fails.
+    """
+    target_number = normalize_phone_number(sender_wa_number) or sender_wa_number
+    add_user_chat_memory(sender_wa_number, "assistant", receipt_msg)
+
+    if len(receipt_msg) <= 1000:
+        req_body = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": target_number,
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": receipt_msg},
+                "action": {
+                    "buttons": [
+                        {
+                            "type": "reply",
+                            "reply": {
+                                "id": f"CANCEL_ORDER:{order_number}",
+                                "title": "❌ Cancel Order",
+                            },
+                        }
+                    ]
+                },
+            },
+        }
+        headers = {
+            "Authorization": f"Bearer {auth}",
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient() as client:
+                res = await client.post(graph_url, json=req_body, headers=headers)
+                if res.status_code in [200, 201]:
+                    return res
+        except Exception as e:
+            print(f"Interactive food confirmation button error: {e}")
+
+    return await send_custom_message(sender_wa_number, receipt_msg, auth, graph_url)
+
+
+async def cancel_customer_order(
+    sender_wa_number: str,
+    db: AsyncSession,
+    auth: str,
+    graph_url: str,
+    order_number: str | None = None,
+    message_text: str = "",
+) -> str:
+    """
+    Cancels an active or pending food/package order for the customer.
+    Notifies any assigned rider (WhatsApp/Telegram) and restaurant (Telegram) when applicable.
+    Returns the confirmation/error message sent to the customer.
+    """
+    possible_numbers = get_phone_variants(sender_wa_number)
+    clean_digits = re.sub(r"[^\d]", "", str(sender_wa_number or ""))
+    clean_last_10 = clean_digits[-10:] if len(clean_digits) >= 10 else clean_digits
+    sender_match_clause = (
+        (models.Orders.sender_wa_number.in_(possible_numbers)) |
+        (models.Orders.sender_wa_number.like(f"%{clean_last_10}%"))
+        if clean_last_10 else models.Orders.sender_wa_number.in_(possible_numbers)
+    )
+
+    target_order_num = (order_number or _extract_order_number_from_text(message_text) or "").strip()
+    order = None
+
+    if target_order_num:
+        res = await db.execute(
+            select(models.Orders)
+            .where(models.Orders.order_number == target_order_num)
+        )
+        order = res.scalars().first()
+    else:
+        cancellable_statuses = [
+            "confirmed", "rider_accepted", "awaiting_pickup",
+            "awaiting_dropoff_address", "awaiting_cart_selection",
+            "package_picked_up", "in_transit", "picked_up",
+            "awaiting_dropoff", "on_the_way", "arrived",
+        ]
+        res = await db.execute(
+            select(models.Orders)
+            .where(sender_match_clause)
+            .where(models.Orders.status.in_(cancellable_statuses))
+            .order_by(models.Orders.created_at.desc())
+        )
+        orders_list = list(res.scalars().all()) if hasattr(res.scalars(), "all") else []
+        if not orders_list:
+            first_item = res.scalars().first()
+            orders_list = [first_item] if first_item else []
+
+        wants_food_specifically = "food" in (message_text or "").lower() or "meal" in (message_text or "").lower() or "madam g" in (message_text or "").lower()
+        if wants_food_specifically and len(orders_list) > 1:
+            food_matches = [o for o in orders_list if getattr(o, "package_image_id", None) == "FOOD_ORDER"]
+            order = food_matches[0] if food_matches else orders_list[0]
+        else:
+            order = orders_list[0] if orders_list else None
+
+    in_transit_prog = {"package_picked_up", "arrived_at_dropoff"}
+    in_transit_statuses = {"package_picked_up", "in_transit", "picked_up", "awaiting_dropoff", "on_the_way", "arrived"}
+    cancellable_stage_statuses = {"confirmed", "rider_accepted", "awaiting_pickup", "awaiting_dropoff_address", "awaiting_cart_selection"}
+
+    if not order:
+        msg = "You currently have no active order to cancel."
+    elif order.status == "cancelled":
+        msg = f"Order *{order.order_number}* is already cancelled."
+    elif order.status == "completed" or order.delivery_progression_status == "package_delivered":
+        msg = f"Order *{order.order_number}* has already been delivered and cannot be cancelled."
+    elif order.delivery_progression_status in in_transit_prog or order.status in in_transit_statuses:
+        msg = (
+            f"⚠️ *Package Already in Transit*\n\n"
+            f"Order *{order.order_number}* has already been picked up by your rider and is on the way to the recipient.\n\n"
+            f"Orders cannot be cancelled automatically once in transit. Please contact our support team at +234 815 103 3428 or intimesender@gmail.com for assistance."
+        )
+    elif order.status in cancellable_stage_statuses:
+        prev_rider_wa = order.rider_wa_number
+        is_food_order = (order.package_image_id == "FOOD_ORDER")
+        had_confirmed_food = is_food_order and order.status in {"confirmed", "rider_accepted", "awaiting_pickup"}
+        already_paid = (getattr(order, "payment_status", None) == "paid") or ((getattr(order, "paid_amount", 0) or 0) > 0)
+
+        order.status = "cancelled"
+        await db.execute(
+            update(models.Orders)
+            .where(models.Orders.order_number == order.order_number)
+            .values(status="cancelled")
+        )
+        await db.commit()
+
+        if prev_rider_wa and not str(prev_rider_wa).startswith("TG:"):
+            rider_cancel_msg = (
+                f"❌ *Order Cancelled*\n\n"
+                f"The customer has cancelled Order *{order.order_number}*.\n\n"
+                f"Thank you for your time — new requests will come your way shortly! 🛵"
+            )
+            await send_custom_message(prev_rider_wa, rider_cancel_msg, auth, graph_url)
+
+        if had_confirmed_food:
+            try:
+                from services import telegram_service
+                await telegram_service.notify_restaurant_order_cancelled(order, db)
+            except Exception as tg_err:
+                print(f"Error notifying restaurant of cancelled food order {order.order_number}: {tg_err}")
+
+        refund_note = (
+            "\n\n💳 Since payment was recorded on this order, please contact support at +234 815 103 3428 or intimesender@gmail.com for your refund or wallet credit."
+            if already_paid else ""
+        )
+        msg = f"❌ Your order *{order.order_number}* has been successfully cancelled.{refund_note}"
+    else:
+        msg = f"Order *{order.order_number}* cannot be cancelled at this stage (Status: {order.status})."
+
+    await send_custom_message(sender_wa_number, msg, auth, graph_url)
+    return msg
+
+
+def _fallback_classify_intent(message_text: str) -> str:
+    """Deterministic fallback intent classifier when Groq is unavailable."""
+    lower = (message_text or "").strip().lower()
+    if any(w in lower for w in ["cancel", "stop my order", "don't want the order", "dont want the order", "abort order"]):
+        return "CANCEL_ORDER"
+    if any(w in lower for w in ["where is my", "where's my", "track", "status", "eta", "how far", "rider", "arrived", "picked up"]):
+        return "TRACK_ORDER"
+    if any(w in lower for w in ["change address", "modify", "edit order", "wrong address", "update address", "change fare"]):
+        return "MODIFY_ORDER"
+    if any(w in lower for w in ["support", "human", "agent", "complaint", "help desk", "customer care", "refund"]):
+        return "SUPPORT"
+    if any(w in lower for w in ["food", "meal", "eat", "hungry", "rice", "jollof", "swallow", "semo", "fufu", "madam g", "restaurant", "menu"]):
+        return "ORDER_FOOD"
+    if any(w in lower for w in ["send package", "send a package", "book a ride", "dispatch", "deliver a parcel"]):
+        return "CREATE_ORDER"
+    return "GENERAL_CHAT"
+
+
+async def classify_message_intent(
+    message_text: str,
+    user_history: list[dict] | None = None,
+    order_context: str = "",
+) -> str:
+
+    """Classifies user intent semantically using Groq JSON mode with conversation & order context."""
+
+    history_block = ""
+    if user_history:
+        history_lines = []
+        for turn in user_history[-4:]:
+            role_label = "Customer" if turn.get("role") == "user" else "Femi (Bot)"
+            content = str(turn.get("content", "")).replace("\n", " ")[:250]
+            if content:
+                history_lines.append(f"- {role_label}: {content}")
+        if history_lines:
+            history_block = "Recent Chat History:\n" + "\n".join(history_lines) + "\n\n"
 
     system_prompt = (
 
-        'You are an intent classification engine for InTime delivery platform.\n'
+        'You are an intent classification engine for InTime delivery and food ordering platform.\n'
 
-        'Classify the user\'s message into exactly ONE of the following intents:\n'
+        f'Order Context: {order_context or "No active order."}\n\n'
 
-        '- \'CREATE_ORDER\': ONLY if user explicitly requests to send a package, book a delivery, or place a new order (e.g. "send an order", "book a ride").\n'
+        f'{history_block}'
 
-        '- \'CANCEL_ORDER\': ONLY if user wants to cancel an active order.\n'
+        'Classify the user\'s latest message into exactly ONE of the following intents:\n'
 
-        '- \'DELETE_ACCOUNT\': ONLY if user explicitly asks to delete their account, delete their data, remove their information, or unregister (e.g. "delete my account", "delete my data", "remove my account", "unregister me").\n'
+        '- \'CANCEL_ORDER\': User wants to cancel an active or pending food/package order (e.g. "cancel", "cancel order", "cancel my food order", "cancel it", "never mind stop the order"). ALWAYS choose CANCEL_ORDER if the user mentions cancelling an order.\n'
 
-        '- \'TRACK_ORDER\': ONLY if user asks for status, ETA, or tracking of an order.\n'
+        '- \'ORDER_FOOD\': User wants to place a new food order, browse a food menu, or buy a meal (and is NOT asking to cancel or track an existing order).\n'
 
-        '- \'MODIFY_ORDER\': ONLY if user asks to change order details or fare.\n'
+        '- \'CREATE_ORDER\': User explicitly requests to send/dispatch a package or parcel, or book a delivery rider.\n'
 
-        '- \'SUPPORT\': ONLY if user asks for support email, human agent, or help desk.\n'
+        '- \'DELETE_ACCOUNT\': ONLY if user explicitly asks to delete their account, delete their data, remove their information, or unregister.\n'
 
-        '- \'GENERAL_CHAT\': All thank-yous, acknowledgments ("alright thank you", "thanks", "okay", "cool"), small talk, general questions, or small chatter.\n\n'
+        '- \'TRACK_ORDER\': User asks for status, ETA, rider location, or tracking of an order (e.g. "where is my food?", "has the rider left?").\n'
+
+        '- \'MODIFY_ORDER\': User asks to change order details, delivery address, items, or fare.\n'
+
+        '- \'SUPPORT\': User asks for support email, human agent, refund help, or help desk.\n'
+
+        '- \'GENERAL_CHAT\': Greetings, thank-yous, acknowledgments, payment confirmations ("I just paid"), or general questions about the conversation.\n\n'
 
         'Output strictly a valid JSON object in this format: {"intent": "LABEL"}'
 
     )
 
-    allowed_intents = {"CREATE_ORDER", "CANCEL_ORDER", "DELETE_ACCOUNT", "TRACK_ORDER", "MODIFY_ORDER", "SUPPORT", "GENERAL_CHAT"}
+    allowed_intents = {"CREATE_ORDER", "ORDER_FOOD", "CANCEL_ORDER", "DELETE_ACCOUNT", "TRACK_ORDER", "MODIFY_ORDER", "SUPPORT", "GENERAL_CHAT"}
 
     models_to_try = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
 
-    
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        return _fallback_classify_intent(message_text)
+
+    messages_payload = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": message_text},
+    ]
 
     try:
 
-        groq_client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
+        groq_client = AsyncGroq(api_key=api_key)
 
         for model_name in models_to_try:
 
@@ -4788,13 +5050,7 @@ async def classify_message_intent(message_text: str) -> str:
 
                 response = await groq_client.chat.completions.create(
 
-                    messages=[
-
-                        {"role": "system", "content": system_prompt},
-
-                        {"role": "user", "content": message_text}
-
-                    ],
+                    messages=messages_payload,
 
                     model=model_name,
 
@@ -4818,7 +5074,7 @@ async def classify_message_intent(message_text: str) -> str:
 
                     return intent
 
-            except Exception as inner_e:
+            except Exception:
 
                 continue
 
@@ -4826,7 +5082,7 @@ async def classify_message_intent(message_text: str) -> str:
 
         print(f"Intent classification error: {e}")
 
-    return "GENERAL_CHAT"
+    return _fallback_classify_intent(message_text)
 
 
 
@@ -4869,6 +5125,30 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
     user_role = await get_user_role(sender_wa_number, db)
 
 
+
+    # --- 0a00. EXPLICIT CANCEL ORDER TRIGGER (ALWAYS takes top priority over food/order/rider/photo gates) ---
+    cancel_triggers = [
+        "cancel order", "cancel my order", "cancel the order",
+        "cancel food order", "cancel my food order", "cancel the food order",
+        "cancel order food", "cancel food", "cancel my food",
+        "cancel delivery", "cancel my delivery", "cancel package", "cancel my package",
+        "stop order", "stop my order", "abort order", "don't want the order", "dont want the order",
+        "i want to cancel", "i'd like to cancel", "id like to cancel", "please cancel",
+    ]
+    if (
+        lower_clean in {"cancel", "cancel it"}
+        or lower_clean.startswith("cancel ")
+        or any(trigger in lower_clean for trigger in cancel_triggers)
+    ) and "delete" not in lower_clean and "account" not in lower_clean:
+        add_user_chat_memory(sender_wa_number, "user", text_body)
+        await cancel_customer_order(
+            sender_wa_number=sender_wa_number,
+            db=db,
+            auth=auth,
+            graph_url=graph_url,
+            message_text=text_body,
+        )
+        return
 
     # --- 0a0. STATE / LOCATION CHANGE TRIGGER ---
     if lower_clean in ["change state", "change location", "switch state", "switch location", "set state", "set location"]:
@@ -5367,30 +5647,25 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
 
 
-    # --- 1c. GREETINGS & WELCOME TRIGGERS (Fast-path: dispatch default_message template) ---
+    # --- 1c. GREETINGS & WELCOME TRIGGERS ---
 
-    greeting_triggers = {
+    user_history = get_user_chat_memory(sender_wa_number)
+    order_context, active_order_ctx = await build_order_context_for_ai(sender_wa_number, db)
 
+    explicit_menu_reset = {"start", "restart", "get started"}
+    bare_greetings = {
         "hi", "hello", "hey", "good morning", "good afternoon", "good evening",
-
-        "start", "menu", "help", "restart", "yo", "femi", "hi femi", "hello femi",
-
-        "greetings", "hey femi", "welcome", "howdy", "sup", "get started"
-
+        "yo", "femi", "hi femi", "hello femi", "greetings", "hey femi", "welcome", "howdy", "sup"
     }
 
-    is_greeting = lower_clean in greeting_triggers or any(
-
-        lower_clean == g or lower_clean.startswith(f"{g} ")
-
-        for g in ["hi", "hello", "hey", "good morning", "good afternoon", "good evening", "howdy"]
-
-    )
-
-    if is_greeting and user_role != "recipient":
-
+    if lower_clean in explicit_menu_reset and user_role != "recipient":
+        add_user_chat_memory(sender_wa_number, "user", text_body)
         await send_default_template(sender_wa_number, username, auth, graph_url)
+        return
 
+    if lower_clean in bare_greetings and user_role != "recipient" and not user_history and not active_order_ctx:
+        add_user_chat_memory(sender_wa_number, "user", text_body)
+        await send_default_template(sender_wa_number, username, auth, graph_url)
         return
 
 
@@ -5445,11 +5720,33 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
 
 
-        intent = await classify_message_intent(text_body)
+        intent = await classify_message_intent(
+            text_body,
+            user_history=user_history,
+            order_context=order_context,
+        )
 
-
+    add_user_chat_memory(sender_wa_number, "user", text_body)
 
     # --- 3. INTENT HANDLING ---
+
+    if intent == "ORDER_FOOD":
+
+        if user_role == "recipient":
+
+            if active_order_ctx:
+
+                intent = "TRACK_ORDER"
+
+            else:
+
+                intent = "GENERAL_CHAT"
+
+        else:
+
+            await handle_food_order_request(sender_wa_number, db, auth, graph_url)
+
+            return
 
     if intent == "CREATE_ORDER":
 
@@ -5497,67 +5794,13 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
     elif intent == "CANCEL_ORDER":
 
-        order = await get_active_ride(sender_wa_number, db)
-
-        if order and order.delivery_progression_status == "package_picked_up":
-
-            msg = (
-
-                f"⚠️ *Package Already in Transit*\n\n"
-
-                f"Order *{order.order_number}* has already been picked up by your rider and is on the way to the recipient.\n\n"
-
-                f"Orders cannot be cancelled automatically once in transit. Please contact our support team at +234 815 103 3428 or intimesender@gmail.com for assistance."
-
-            )
-
-        elif order and order.status in ["confirmed", "rider_accepted", "awaiting_pickup"]:
-
-            prev_rider_wa = order.rider_wa_number
-
-            await db.execute(
-
-                update(models.Orders)
-
-                .where(models.Orders.order_number == order.order_number)
-
-                .values(status="cancelled")
-
-            )
-
-            await db.commit()
-
-
-
-            # Notify rider if one was assigned
-
-            if prev_rider_wa:
-
-                rider_cancel_msg = (
-
-                    f"❌ *Order Cancelled*\n\n"
-
-                    f"The customer has cancelled Order *{order.order_number}*.\n\n"
-
-                    f"Thank you for your time — new requests will come your way shortly! 🛵"
-
-                )
-
-                await send_custom_message(prev_rider_wa, rider_cancel_msg, auth, graph_url)
-
-
-
-            msg = f"❌ Your order *{order.order_number}* has been successfully cancelled."
-
-        elif order:
-
-            msg = f"Order *{order.order_number}* cannot be cancelled at this stage (Status: {order.status})."
-
-        else:
-
-            msg = "You currently have no active order to cancel."
-
-        await send_custom_message(sender_wa_number, msg, auth, graph_url)
+        await cancel_customer_order(
+            sender_wa_number=sender_wa_number,
+            db=db,
+            auth=auth,
+            graph_url=graph_url,
+            message_text=text_body,
+        )
 
         return
 
@@ -5619,13 +5862,25 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
     elif intent == "MODIFY_ORDER":
 
-        msg = (
+        if active_order_ctx and active_order_ctx.package_image_id == "FOOD_ORDER":
 
-            f"To modify your delivery details or create a new order, "
+            msg = (
 
-            f"please type *Send an Order* in this chat whenever you're ready!"
+                f"To change your food order *{active_order_ctx.order_number}*, you can type *Cancel Order* to cancel it and place a fresh order with *Order Food*.\n\n"
 
-        )
+                f"If you only need to update your delivery address or need urgent help, please contact support at +234 815 103 3428."
+
+            )
+
+        else:
+
+            msg = (
+
+                f"To modify your delivery details or create a new order, "
+
+                f"please type *Send an Order* in this chat whenever you're ready!"
+
+            )
 
         await send_custom_message(sender_wa_number, msg, auth, graph_url)
 
@@ -5637,19 +5892,7 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
     try:
 
-        order = await get_active_order_for_customer_or_recipient(sender_wa_number, db)
-
-        if order:
-
-            prog_status = f", Delivery Progression: {order.delivery_progression_status}" if order.delivery_progression_status else ""
-
-            v_code = f", Verification Code: {order.verification_code}" if order.verification_code else ""
-
-            order_context = f"Active order: {order.order_number} (Status: {order.status}{prog_status}{v_code})."
-
-        else:
-
-            order_context = "No active delivery order."
+        order_context, active_order_ctx = await build_order_context_for_ai(sender_wa_number, db)
 
 
 
@@ -5745,23 +5988,15 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
         user_history = get_user_chat_memory(sender_wa_number)
 
-        if not user_history and user_role != "recipient":
-
-            # First turn from customer / prospect: dispatch default_message template to close lead in fewest messages
-
-            await send_default_template(sender_wa_number, username, auth, graph_url)
-
-            return
-
-
-
         messages_payload = [{"role": "system", "content": system_prompt}]
 
         for turn in user_history:
 
             messages_payload.append(turn)
 
-        messages_payload.append({"role": "user", "content": text_body})
+        if not user_history or user_history[-1].get("content") != text_body:
+
+            messages_payload.append({"role": "user", "content": text_body})
 
 
 
@@ -5809,22 +6044,32 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
             ai_reply = ai_reply.replace("**", "*")
 
-            add_user_chat_memory(sender_wa_number, "user", text_body)
-
-            add_user_chat_memory(sender_wa_number, "assistant", ai_reply)
-
             await send_custom_message(sender_wa_number, ai_reply, auth, graph_url)
 
         else:
 
-            if user_role != "recipient":
-
-                await send_default_template(sender_wa_number, username, auth, graph_url)
-
-            else:
-
+            if active_order_ctx:
+                is_food = getattr(active_order_ctx, "package_image_id", None) == "FOOD_ORDER"
+                ord_label = "food order" if is_food else "delivery order"
+                fallback_msg = (
+                    f"Hi {username}! 👋 Your {ord_label} *{active_order_ctx.order_number}* is currently *{active_order_ctx.status.replace('_', ' ')}*.\n\n"
+                    f"• Type *Track Order* to check live status\n"
+                    f"• Type *Cancel Order* if you wish to cancel it\n"
+                    f"• Or send your payment receipt screenshot if awaiting confirmation!"
+                )
+                await send_custom_message(sender_wa_number, fallback_msg, auth, graph_url)
+            elif user_role == "recipient":
                 fallback_msg = get_dynamic_femi_welcome(username, is_recipient=True)
-
+                await send_custom_message(sender_wa_number, fallback_msg, auth, graph_url)
+            elif len(user_history) <= 1:
+                await send_default_template(sender_wa_number, username, auth, graph_url)
+            else:
+                fallback_msg = (
+                    f"I'm here to help, {username}! 🛵✨\n\n"
+                    f"• Type *Order Food* to order a meal (Kogi State)\n"
+                    f"• Type *Send a Package* to book a rider (Lagos)\n"
+                    f"• Type *Track Order* or *Cancel Order* to manage an active order"
+                )
                 await send_custom_message(sender_wa_number, fallback_msg, auth, graph_url)
 
 
@@ -5833,13 +6078,20 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
         print(f"Groq AI error: {e}")
 
-        if user_role != "recipient":
+        if user_role == "recipient":
 
-            await send_default_template(sender_wa_number, username, auth, graph_url)
+            fallback_msg = get_dynamic_femi_welcome(username, is_recipient=True)
+
+            await send_custom_message(sender_wa_number, fallback_msg, auth, graph_url)
 
         else:
 
-            fallback_msg = get_dynamic_femi_welcome(username, is_recipient=True)
+            fallback_msg = (
+                f"I'm here to help, {username}! 🛵✨\n\n"
+                f"• Type *Order Food* to order a meal (Kogi State)\n"
+                f"• Type *Send a Package* to book a rider (Lagos)\n"
+                f"• Type *Track Order* or *Cancel Order* to manage an active order"
+            )
 
             await send_custom_message(sender_wa_number, fallback_msg, auth, graph_url)
 

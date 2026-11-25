@@ -58,30 +58,36 @@ MEAL_PRICES = {
 
 # Popular pre-designed packs
 PREDESIGNED_PACKS = {
+    "pack_mixed_special": {
+        "title": "Fried & Jollof Combo",
+        "description": "Fried & Jollof Rice + Big Beef + Salad",
+        "price": 2300,
+        "items": ["Mixed (Fried & Jollof) (₦1,300)", "1x Big Beef (₦500)", "Salad (₦500)"]
+    },
+    "pack_swallow_special": {
+        "title": "Swallow Special",
+        "description": "1 Wrap Semo + Egusi Soup + 2x Goat Meat",
+        "price": 1900,
+        "items": ["1 Wrap Semo (₦700)", "Egusi Soup (₦200)", "2x Goat Meat (₦1,000)"]
+    },
+    "pack_fried_feast": {
+        "title": "Rice & Beans Feast",
+        "description": "White Rice & Beans + 2x Big Beef + Salad + Coke",
+        "price": 3300,
+        "items": ["White Rice & Beans (₦1,300)", "Stew (₦0)", "2x Big Beef (₦1,000)", "Salad (₦500)", "Coke (₦500)"]
+    },
+    "pack_rice_beans": {
+        "title": "Rice & Beans Combo",
+        "description": "White Rice & Beans + 2x Small Beef + Plantain",
+        "price": 2200,
+        "items": ["White Rice & Beans (₦1,300)", "Stew (₦0)", "2x Small Beef (₦400)", "Plantain (₦500)"]
+    },
     "pack_classic_jollof": {
         "title": "Classic Jollof Pack",
         "description": "Jollof Rice + Medium Chicken + Plantain",
         "price": 5300,
         "items": ["Jollof Rice (₦1,300)", "Medium Chicken (₦3,500)", "Plantain (₦500)"]
     },
-    "pack_swallow_special": {
-        "title": "Swallow Special",
-        "description": "1 Wrap Semo + Egusi Soup + 1x Goat Meat",
-        "price": 1400,
-        "items": ["1 Wrap Semo (₦700)", "Egusi Soup (₦200)", "1x Goat Meat (₦500)"]
-    },
-    "pack_fried_feast": {
-        "title": "Fried Feast",
-        "description": "Fried Rice + 2x Big Beef + Salad + Coke",
-        "price": 3300,
-        "items": ["Fried Rice (₦1,300)", "2x Big Beef (₦1,000)", "Salad (₦500)", "Coke (₦500)"]
-    },
-    "pack_rice_beans": {
-        "title": "Rice & Beans Combo",
-        "description": "White Rice and Beans + 2x Small Beef + Plantain",
-        "price": 2200,
-        "items": ["White Rice & Beans (₦1,300)", "Stew (₦0)", "2x Small Beef (₦400)", "Plantain (₦500)"]
-    }
 }
 
 # Master stock catalog synced between Telegram /stock dashboard and WhatsApp Flow
@@ -123,19 +129,21 @@ STOCK_CATALOG: List[Dict[str, Any]] = [
 STOCK_ITEM_BY_KEY: Dict[str, Dict[str, Any]] = {item["key"]: item for item in STOCK_CATALOG}
 
 PACK_DEPENDENCIES: Dict[str, set[str]] = {
-    "pack_classic_jollof": {"rice_jollof", "protein_chicken_med", "side_plantain"},
+    "pack_mixed_special": {"rice_jollof", "rice_fried", "protein_big_beef", "side_salad"},
     "pack_swallow_special": {"swallow_semo", "soup_egusi", "protein_goat"},
-    "pack_fried_feast": {"rice_fried", "protein_big_beef", "side_salad", "drink_coke"},
+    "pack_fried_feast": {"rice_white_beans", "soup_stew", "protein_big_beef", "side_salad", "drink_coke"},
     "pack_rice_beans": {"rice_white_beans", "soup_stew", "protein_small_beef", "side_plantain"},
+    "pack_classic_jollof": {"rice_jollof", "protein_chicken_med", "side_plantain"},
 }
 
 PACK_MENU_OPTIONS = [
-    {"id": "bulk_office_order", "title": "📋 Bulk Office Order", "description": "Paste WhatsApp list for all colleagues"},
     {"id": "skip_to_custom", "title": "🛠️ Build Custom Pack", "description": "Customize base, soup, meats & extras"},
-    {"id": "pack_classic_jollof", "title": "Classic Jollof (₦5,300)", "description": "Jollof Rice + Med Chicken + Plantain"},
-    {"id": "pack_swallow_special", "title": "Swallow Special (₦1,400)", "description": "1 Wrap Semo + Egusi Soup + 1x Goat Meat"},
-    {"id": "pack_fried_feast", "title": "Fried Feast (₦3,300)", "description": "Fried Rice + 2x Big Beef + Salad + Coke"},
+    {"id": "bulk_office_order", "title": "📋 Bulk Office Order", "description": "Paste WhatsApp list for all colleagues"},
+    {"id": "pack_mixed_special", "title": "Fried & Jollof Combo (₦2,300)", "description": "Fried & Jollof Rice + Big Beef + Salad"},
+    {"id": "pack_swallow_special", "title": "Swallow Special (₦1,900)", "description": "1 Wrap Semo + Egusi Soup + 2x Goat Meat"},
+    {"id": "pack_fried_feast", "title": "Rice & Beans Feast (₦3,300)", "description": "White Rice & Beans + 2x Big Beef + Salad + Coke"},
     {"id": "pack_rice_beans", "title": "Rice & Beans Combo (₦2,200)", "description": "White Rice & Beans + 2x Small Beef + Plantain"},
+    {"id": "pack_classic_jollof", "title": "Classic Jollof (₦5,300)", "description": "Jollof Rice + Med Chicken + Plantain"},
 ]
 
 BASE_MEAL_FLOW_OPTIONS = [
@@ -992,11 +1000,12 @@ def parse_bulk_order(raw_text: str, out_of_stock: set[str] | None = None) -> tup
 
         if explicit_price is not None:
             price = explicit_price
-            items_list = [desc]
+            _, detected_items = estimate_items_price(desc)
+            items_list = detected_items if detected_items else [s.strip() for s in re.split(r',(?![^()]*\))', desc) if s.strip()]
         else:
-            estimated_price, _ = estimate_items_price(desc)
+            estimated_price, detected_items = estimate_items_price(desc)
             price = estimated_price
-            items_list = [desc]
+            items_list = detected_items if detected_items else [s.strip() for s in re.split(r',(?![^()]*\))', desc) if s.strip()]
 
         if oos:
             sold_out_hits = _detect_sold_out_in_line(desc, oos)
@@ -1020,8 +1029,33 @@ def parse_bulk_order(raw_text: str, out_of_stock: set[str] | None = None) -> tup
     return packs, subtotal
 
 
+def _format_single_item_left_right(raw_item: str) -> list[str]:
+    """
+    Formats an item string (or comma-separated item string) into vertical bullet lines
+    with the item name on the left and its price clearly on the right (e.g. '• 2x Small Beef — ₦400').
+    """
+    if not raw_item or not str(raw_item).strip():
+        return []
+    parts = [p.strip() for p in re.split(r',(?![^()]*\))', str(raw_item)) if p.strip()]
+    formatted: list[str] = []
+    for part in parts:
+        clean = re.sub(r'^[•\-\*]\s*', '', part).strip()
+        if not clean:
+            continue
+        m = re.match(r'^(.*?)\s*\((₦[0-9,]+|SOLD OUT\s*-\s*₦0)\)\s*$', clean)
+        if m:
+            item_name = m.group(1).strip()
+            price_str = m.group(2).strip()
+            formatted.append(f"• {item_name} — {price_str}")
+        elif clean.lower() == "stew":
+            formatted.append("• Stew — ₦0")
+        else:
+            formatted.append(f"• {clean}")
+    return formatted
+
+
 def format_cart_display(cart_packs: list[dict]) -> tuple[str, int]:
-    """Formats cart items into clean bulleted text and computes food subtotal."""
+    """Formats cart items into vertical per-item lines (item on left, price on right) and computes food subtotal."""
     if not cart_packs:
         return "Your cart is empty.", 0
 
@@ -1031,9 +1065,12 @@ def format_cart_display(cart_packs: list[dict]) -> tuple[str, int]:
         name = pack.get("pack_name", f"Pack {idx}")
         qty = pack.get("quantity", 1)
         total = pack.get("total_price", 0)
-        items_summary = ", ".join(pack.get("items", []))
-        note = f" (Note: {pack['note']})" if pack.get("note") else ""
-        lines.append(f"📦 *{name}* (x{qty}) — ₦{total:,}\n• {items_summary}{note}")
+        item_lines: list[str] = []
+        for raw_item in pack.get("items", []):
+            item_lines.extend(_format_single_item_left_right(raw_item))
+        items_block = "\n".join(item_lines) if item_lines else "• Custom Meal"
+        note_line = f"\n📝 _Note: {pack['note']}_" if pack.get("note") else ""
+        lines.append(f"📦 *{name}* (x{qty}) — ₦{total:,}\n{items_block}{note_line}")
         subtotal += total
 
     return "\n\n".join(lines), subtotal
@@ -1067,6 +1104,31 @@ def get_phone_variants(phone: str) -> list[str]:
         raw_fmt = canonical[3:]
         variants.update([canonical, local_fmt, plus_fmt, raw_fmt])
     return [v for v in variants if v]
+
+
+INVALID_ADDRESS_PLACEHOLDERS = {
+    "",
+    "customer address",
+    "new address",
+    "address confirmed at delivery",
+    "none",
+    "null",
+    "dropoff location",
+    "pickup location",
+    "undefined",
+    "n/a",
+    "na",
+}
+
+
+def is_valid_delivery_address(addr: str | None) -> bool:
+    """Return True if addr is a real delivery address and not a placeholder."""
+    if not addr or not isinstance(addr, str):
+        return False
+    cleaned = addr.strip()
+    if len(cleaned) < 5:
+        return False
+    return cleaned.lower() not in INVALID_ADDRESS_PLACEHOLDERS
 
 
 async def resolve_customer_details(sender_wa: str, db: AsyncSession) -> tuple[bool, str, str, str]:
@@ -1104,11 +1166,9 @@ async def resolve_customer_details(sender_wa: str, db: AsyncSession) -> tuple[bo
                 customer_name = raw_name
             # Check address column on User table
             user_addr = getattr(user_obj, "address", None)
-            if user_addr and isinstance(user_addr, str):
-                addr_clean = user_addr.strip()
-                if len(addr_clean) >= 5 and addr_clean.lower() not in ["customer address", "none", "null", "dropoff location", "pickup location", "undefined"]:
-                    saved_address = addr_clean
-                    saved_phone = (user_obj.display_phone_number or user_obj.wa_id or sender_wa).strip()
+            if is_valid_delivery_address(user_addr):
+                saved_address = user_addr.strip()
+                saved_phone = (user_obj.display_phone_number or user_obj.wa_id or sender_wa).strip()
     except Exception as u_err:
         logger.warning(f"Error querying models.User for {sender_wa}: {u_err}")
 
@@ -1131,7 +1191,7 @@ async def resolve_customer_details(sender_wa: str, db: AsyncSession) -> tuple[bo
             for o in orders:
                 if o.package_image_id == "FOOD_ORDER":
                     addr = (o.dropoff_location_name or "").strip()
-                    if addr and len(addr) >= 5 and addr.lower() not in ["customer address", "none", "null", "dropoff location", "undefined"]:
+                    if is_valid_delivery_address(addr):
                         saved_address = addr
                         saved_phone = (o.recipient_phone_number or sender_wa).strip()
                         break
@@ -1140,7 +1200,7 @@ async def resolve_customer_details(sender_wa: str, db: AsyncSession) -> tuple[bo
             if not saved_address:
                 for o in orders:
                     addr = (o.dropoff_location_name or "").strip()
-                    if addr and len(addr) >= 5 and addr.lower() not in ["customer address", "none", "null", "dropoff location", "undefined"]:
+                    if is_valid_delivery_address(addr):
                         saved_address = addr
                         saved_phone = (o.recipient_phone_number or sender_wa).strip()
                         break
@@ -1149,7 +1209,7 @@ async def resolve_customer_details(sender_wa: str, db: AsyncSession) -> tuple[bo
             if not saved_address:
                 for o in orders:
                     addr = (o.pickup_location_name or "").strip()
-                    if addr and len(addr) >= 5 and addr.lower() not in ["pickup location", "customer address", "none", "null", "undefined"] and "madam g" not in addr.lower() and "restaurant" not in addr.lower():
+                    if is_valid_delivery_address(addr) and "madam g" not in addr.lower() and "restaurant" not in addr.lower():
                         saved_address = addr
                         saved_phone = (o.recipient_phone_number or sender_wa).strip()
                         break
@@ -1270,7 +1330,7 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
             saved_address = saved_address or token_saved_addr
             saved_phone = saved_phone or token_saved_phone or sender_wa
 
-            has_valid_saved_address = bool(saved_address and len(saved_address) >= 5 and saved_address.lower() not in ["customer address", "none", "null", "dropoff location", "undefined"])
+            has_valid_saved_address = is_valid_delivery_address(saved_address)
 
             if has_valid_saved_address:
                 greeting = f"Welcome back, *{customer_name}*! 🍲" if customer_name else "Welcome back! 🍲"
@@ -1298,7 +1358,7 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                     "screen": "CONFIRM_ADDRESS_SCREEN",
                     "data": {
                         "has_saved_address": False,
-                        "saved_address": "New address",
+                        "saved_address": "",
                         "saved_phone": saved_phone or sender_wa or "08000000000",
                         "address_display": "Enter your delivery address below.",
                         "use_previous": "no"
@@ -1383,7 +1443,7 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                     delivery_address = house_num or "Customer Address"
 
                 # Persist this address to models.User immediately so it is remembered permanently
-                if sender_wa and delivery_address and len(delivery_address) >= 5 and delivery_address != "Customer Address":
+                if sender_wa and is_valid_delivery_address(delivery_address):
                     try:
                         variants = get_phone_variants(sender_wa)
                         await db.execute(
@@ -1418,15 +1478,15 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                 use_prev = data.get("use_previous", "yes")
                 saved_addr = (data.get("saved_address") or data.get("delivery_address") or delivery_address or "").strip()
                 
-                # If saved_addr is missing from client data, try resolving from database
-                if not saved_addr or len(saved_addr) < 5 or saved_addr.lower() in ["customer address", "none", "null", "undefined"]:
+                # If saved_addr is missing or a placeholder, try resolving from database
+                if not is_valid_delivery_address(saved_addr):
                     _, _, db_addr, db_phone = await resolve_customer_details(sender_wa, db)
-                    if db_addr and len(db_addr) >= 5:
+                    if is_valid_delivery_address(db_addr):
                         saved_addr = db_addr
                         if db_phone:
                             contact_phone = db_phone
 
-                if use_prev == "yes" and len(saved_addr) >= 5 and saved_addr.lower() not in ["customer address", "none", "null", "undefined"]:
+                if use_prev == "yes" and is_valid_delivery_address(saved_addr):
                     # Proceed directly to Restaurant selection (RATE) with verified address
                     resp_payload = {
                         "version": "3.0",
@@ -1455,7 +1515,6 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                     "delivery_address": delivery_address,
                     "contact_phone": contact_phone,
                     "restaurant": restaurant,
-                    "restaurant_logo": LOGO_DATA_URI,
                     "cart_packs": current_cart
                 }
                 if is_dynamic_flow:
@@ -1478,7 +1537,6 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                         "screen": "BULK_ORDER_SCREEN",
                         "data": {
                             "restaurant": restaurant,
-                            "restaurant_logo": LOGO_DATA_URI,
                             "delivery_address": delivery_address,
                             "contact_phone": contact_phone,
                             "cart_packs": current_cart
@@ -1488,7 +1546,6 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                     # Navigate to Custom Pack 1
                     custom_data = {
                         "restaurant": restaurant,
-                        "restaurant_logo": LOGO_DATA_URI,
                         "delivery_address": delivery_address,
                         "contact_phone": contact_phone,
                         "cart_packs": current_cart
@@ -1636,7 +1693,6 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                     target_screen = next_screen_map.get(screen, "CART_REVIEW_SCREEN")
                     target_data = {
                         "restaurant": restaurant,
-                        "restaurant_logo": LOGO_DATA_URI,
                         "delivery_address": delivery_address,
                         "contact_phone": contact_phone,
                         "cart_packs": current_cart
@@ -1674,9 +1730,9 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                 delivery_fee = calculate_delivery_fee(total_pack_count)
                 grand_total = subtotal + delivery_fee
                 final_address = delivery_address or street_name or data.get("saved_address") or ""
-                if not final_address or final_address.lower() in ["customer address", "none", "null", "undefined", ""]:
+                if not is_valid_delivery_address(final_address):
                     _, _, db_addr, _ = await resolve_customer_details(sender_wa, db)
-                    final_address = db_addr or "Address confirmed at delivery"
+                    final_address = db_addr if is_valid_delivery_address(db_addr) else "Address confirmed at delivery"
 
                 confirm_display = (
                     f"📋 *Order Breakdown ({total_pack_count} pack{'s' if total_pack_count > 1 else ''}):*\n"
@@ -1689,11 +1745,12 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                     f"💳 *Grand Total:* *₦{grand_total:,}*"
                 )
 
+                persisted_address = final_address if is_valid_delivery_address(final_address) else ""
                 resp_payload = {
                     "version": "3.0",
                     "screen": "screen_itnvpz",
                     "data": {
-                        "delivery_address": delivery_address,
+                        "delivery_address": persisted_address,
                         "contact_phone": contact_phone,
                         "restaurant": restaurant,
                         "subtotal": subtotal,
@@ -1703,7 +1760,7 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                         "confirm_display": confirm_display,
                         "screen_1_Restaurants_0": [restaurant],
                         "screen_0_HouseFlat_Number_0": house_num,
-                        "screen_0_Street_Name_1": street_name or delivery_address,
+                        "screen_0_Street_Name_1": street_name or persisted_address,
                         "screen_0_Receivers_Number_2": contact_phone
                     }
                 }

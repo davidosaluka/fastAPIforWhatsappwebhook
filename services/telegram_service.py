@@ -332,6 +332,68 @@ async def send_telegram_audio(
         return None
 
 
+def format_order_items_vertically(raw_text: str, include_prices: bool = True) -> str:
+    """
+    Ensures every item in a pack is displayed vertically on its own bullet line.
+    - When include_prices=True (Restaurant view): '• Item Name — ₦Price'
+    - When include_prices=False (Rider checklist): '• Item Name'
+    """
+    if not raw_text or not str(raw_text).strip():
+        return "Food Items"
+
+    text = re.sub(r'^Food Order from [^|]+\|\s*', '', str(raw_text)).strip()
+    out_lines: list[str] = []
+
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            out_lines.append("")
+            continue
+
+        # Pack header line (e.g. '📦 *Pack 1* (x1) — ₦27,700')
+        if s.startswith("📦") or re.match(r'^\*?Pack\s+\d+', s, re.IGNORECASE):
+            if include_prices:
+                out_lines.append(s)
+            else:
+                out_lines.append(re.sub(r'\s*[-–—]\s*[₦N]?[\d,]+\s*$', '', s))
+            continue
+
+        # Note line
+        if s.startswith("📝") or s.lower().startswith("note:"):
+            out_lines.append(s)
+            continue
+
+        # Bullet / item line: split any comma-separated items (ignoring commas inside parentheses/prices)
+        body = re.sub(r'^[•\-\*]\s*', '', s).strip()
+        # Extract trailing "(Note: ...)" if present on legacy lines
+        note_suffix = ""
+        note_m = re.search(r'\s*\(Note:\s*([^)]+)\)\s*$', body)
+        if note_m:
+            note_suffix = note_m.group(1).strip()
+            body = body[:note_m.start()].strip()
+
+        parts = [p.strip() for p in re.split(r',(?![^()]*\)|\d{3})', body) if p.strip()]
+        for part in parts:
+            clean_part = re.sub(r'^[•\-\*]\s*', '', part).strip()
+            if not clean_part:
+                continue
+            m_paren = re.match(r'^(.*?)\s*\((₦[0-9,]+|SOLD OUT\s*-\s*₦0)\)\s*$', clean_part)
+            m_dash = re.match(r'^(.*?)\s*[-–—]\s*(₦[0-9,]+|SOLD OUT\s*-\s*₦0)\s*$', clean_part)
+            if m_paren:
+                item_label, price_label = m_paren.group(1).strip(), m_paren.group(2).strip()
+                out_lines.append(f"• {item_label} — {price_label}" if include_prices else f"• {item_label}")
+            elif m_dash:
+                item_label, price_label = m_dash.group(1).strip(), m_dash.group(2).strip()
+                out_lines.append(f"• {item_label} — {price_label}" if include_prices else f"• {item_label}")
+            else:
+                out_lines.append(f"• {clean_part}")
+
+        if note_suffix:
+            out_lines.append(f"📝 _Note: {note_suffix}_")
+
+    return "\n".join(out_lines).strip() or "Food Items"
+
+
 async def notify_restaurant_food_order(
     order: models.Orders,
     restaurant_name: str,
@@ -372,8 +434,11 @@ async def notify_restaurant_food_order(
         logger.warning(f"No Telegram chat ID found for restaurant '{restaurant_name}'. Notification skipped.")
         return False
 
-    # Format message
-    clean_items = items_summary or order.package_description or "Food Items"
+    # Format message with vertical per-item breakdown (item on left, price on right)
+    clean_items = format_order_items_vertically(
+        items_summary or order.package_description or "Food Items",
+        include_prices=True,
+    )
     msg = (
         f"🔔 *NEW FOOD ORDER RECEIVED!* 🍲✨\n\n"
         f"*Order #:* `{order.order_number}`\n"
@@ -406,6 +471,74 @@ async def notify_restaurant_food_order(
         reply_markup=keyboard,
         disable_notification=False
     )
+    return bool(resp and resp.get("ok"))
+
+
+async def notify_restaurant_order_cancelled(
+    order: models.Orders,
+    db: AsyncSession,
+    reason: str = "Cancelled by customer",
+) -> bool:
+    """Notifies the restaurant's Telegram chat when a food order is cancelled."""
+    restaurant_name = (order.pickup_location_name or "Madam G Restaurant").replace(", Lagos", "").strip()
+    chat_id = None
+
+    try:
+        slug_guess = restaurant_name.lower().replace(" ", "_").replace("'", "")
+        rest_stmt = select(models.Restaurants).where(
+            (models.Restaurants.name.ilike(f"%{restaurant_name}%")) |
+            (models.Restaurants.slug == slug_guess)
+        )
+        res = await db.execute(rest_stmt)
+        restaurant_obj = res.scalars().first()
+        if restaurant_obj and restaurant_obj.telegram_chat_id:
+            chat_id = restaurant_obj.telegram_chat_id
+    except Exception as e:
+        logger.warning(f"Error querying restaurant {restaurant_name} from DB on cancel: {e}")
+
+    if not chat_id:
+        chat_id = get_fallback_restaurant_chat_id()
+
+    if not chat_id:
+        logger.warning(f"No Telegram chat ID found for restaurant '{restaurant_name}'. Cancel alert skipped.")
+        return False
+
+    msg = (
+        f"❌ *FOOD ORDER CANCELLED*\n\n"
+        f"*Order #:* `{order.order_number}`\n"
+        f"*Restaurant:* {restaurant_name}\n"
+        f"*Customer Phone:* `{order.sender_wa_number}`\n"
+        f"*Reason:* {reason}\n\n"
+        f"Please do not prepare or dispatch this order."
+    )
+    resp = await send_telegram_message(
+        chat_id=chat_id,
+        text=msg,
+        parse_mode="Markdown",
+        disable_notification=False
+    )
+
+    # Also update any Telegram rider dispatch messages for this order so riders cannot claim or pick it up
+    try:
+        offers_res = await db.execute(
+            select(models.RiderOffer).where(models.RiderOffer.order_number == order.order_number)
+        )
+        offers = offers_res.scalars().all() if hasattr(offers_res.scalars(), "all") else []
+        for off in offers:
+            if getattr(off, "rider_wa_number", "") and str(off.rider_wa_number).startswith("TG:"):
+                parts = str(off.rider_wa_number).split(":")
+                if len(parts) >= 3:
+                    r_chat_id = parts[1]
+                    r_msg_id = int(parts[2])
+                    await edit_telegram_message(
+                        chat_id=r_chat_id,
+                        message_id=r_msg_id,
+                        text=f"❌ *Order #{order.order_number} was cancelled by the customer.*",
+                        parse_mode="Markdown",
+                    )
+    except Exception as r_err:
+        logger.warning(f"Failed to update Telegram rider messages on cancel for {order.order_number}: {r_err}")
+
     return bool(resp and resp.get("ok"))
 
 
@@ -659,7 +792,7 @@ def extract_order_financials(order: models.Orders) -> Dict[str, Any]:
     fallback for legacy orders.
     """
     raw_desc = str(order.package_description or "").strip()
-    clean_items = re.sub(r'^Food Order from [^|]+\|\s*', '', raw_desc).strip()
+    clean_items = format_order_items_vertically(raw_desc, include_prices=True)
     clean_items_plain = clean_items.replace("*", "").strip() or "Food Items"
 
     qty_matches = re.findall(r'\(x(\d+)\)', clean_items_plain)

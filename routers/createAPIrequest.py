@@ -20,7 +20,7 @@ from sqlalchemy import select, update
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
 
@@ -37,6 +37,7 @@ import os
 from dotenv import load_dotenv
 
 import replyhandler
+from routers.flow_endpoint import is_valid_delivery_address
 from services import telegram_service, receipt_service
 
 
@@ -509,97 +510,15 @@ async def createAPIrequest(apirequest: apiRequestCreate, db: Annotated[AsyncSess
 
             order_number = button_id.split(":", 1)[1]
 
-
-
-            order_res = await db.execute(
-
-                select(models.Orders).where(models.Orders.order_number == order_number)
-
+            await replyhandler.cancel_customer_order(
+                sender_wa_number=sender_wa_number,
+                db=db,
+                auth=AUTH,
+                graph_url=GRAPH_URL,
+                order_number=order_number,
             )
 
-            order = order_res.scalars().first()
-
-
-
-            if order and order.status in ["confirmed", "rider_accepted"]:
-
-                if order.delivery_progression_status == "package_picked_up":
-
-                    in_transit_msg = (
-
-                        f"⚠️ *Package Already in Transit*\n\n"
-
-                        f"Your rider has already picked up your package for Order *{order_number}* and is on the way to the recipient.\n\n"
-
-                        f"Orders cannot be cancelled automatically once picked up. Please contact our support team at +234 815 103 3428 or intimesender@gmail.com for immediate help."
-
-                    )
-
-                    await replyhandler.send_custom_message(sender_wa_number, in_transit_msg, AUTH, GRAPH_URL)
-
-                    return
-
-
-
-                prev_rider_wa = order.rider_wa_number
-
-
-
-                # Cancel the order
-
-                await db.execute(
-
-                    update(models.Orders)
-
-                    .where(models.Orders.order_number == order_number)
-
-                    .values(status="cancelled")
-
-                )
-
-                await db.commit()
-
-
-
-                # Notify the rider (if one was assigned)
-
-                if prev_rider_wa:
-
-                    rider_cancel_msg = (
-
-                        f"❌ *Order Cancelled*\n\n"
-
-                        f"The customer has cancelled Order *{order_number}*.\n\n"
-
-                        f"Thank you for your time — new requests will come your way shortly! 🛵"
-
-                    )
-
-                    await replyhandler.send_custom_message(prev_rider_wa, rider_cancel_msg, AUTH, GRAPH_URL)
-
-
-
-                # Confirm cancellation to customer and ask for reason
-
-                cancel_confirm_msg = (
-
-                    f"❌ *Order Cancelled*\n\n"
-
-                    f"Your order *{order_number}* has been successfully cancelled.\n\n"
-
-                    f"We're sorry to see you go! 🙏 If you'd like to share why you cancelled, just type your reason below — your feedback helps us improve."
-
-                )
-
-                await replyhandler.send_custom_message(sender_wa_number, cancel_confirm_msg, AUTH, GRAPH_URL)
-
-            else:
-
-                await replyhandler.send_custom_message(
-
-                    sender_wa_number, "This order cannot be cancelled at its current stage.", AUTH, GRAPH_URL
-
-                )
+            return
 
 
 
@@ -911,28 +830,27 @@ async def createAPIrequest(apirequest: apiRequestCreate, db: Annotated[AsyncSess
 
             cart_packs_raw = json_response.get("cart_packs")
 
-            raw_address = (
+            address_candidates = [
+                json_response.get("delivery_address"),
+                json_response.get("screen_0_Street_Name_1"),
+                json_response.get("address"),
+                json_response.get("dropoff_address"),
+                json_response.get("street_address"),
+                json_response.get("Your Address"),
+                json_response.get("your_address"),
+                *[
+                    v for k, v in json_response.items()
+                    if "address" in str(k).lower() and v
+                ],
+            ]
 
-                json_response.get("delivery_address") or 
-
-                json_response.get("screen_0_Street_Name_1") or 
-
-                json_response.get("address") or 
-
-                json_response.get("dropoff_address") or 
-
-                json_response.get("street_address") or 
-
-                json_response.get("Your Address") or 
-
-                json_response.get("your_address") or
-
-                next((str(v) for k, v in json_response.items() if "address" in str(k).lower() and v and str(v).lower() not in ["customer address", "none", "null"]), "Customer Address")
-
+            raw_address = next(
+                (str(c).strip() for c in address_candidates if is_valid_delivery_address(str(c) if c is not None else None)),
+                "Customer Address",
             )
 
             house_flat = str(json_response.get("screen_0_HouseFlat_Number_0") or "").strip()
-            if house_flat and house_flat not in raw_address and raw_address != "Customer Address":
+            if house_flat and house_flat not in raw_address and is_valid_delivery_address(raw_address):
                 raw_address = f"{house_flat}, {raw_address}".strip(", ")
 
             selected_restaurant = (
@@ -1053,7 +971,7 @@ async def createAPIrequest(apirequest: apiRequestCreate, db: Annotated[AsyncSess
                 await db.refresh(new_food_order)
 
                 # Persist raw_address to models.User so customer's saved address is remembered
-                if raw_address and len(raw_address) >= 5 and raw_address != "Customer Address":
+                if is_valid_delivery_address(raw_address):
                     try:
                         await db.execute(
                             update(models.User)
@@ -1091,7 +1009,9 @@ async def createAPIrequest(apirequest: apiRequestCreate, db: Annotated[AsyncSess
                     f"Powered by *InTime.*"
                 )
 
-                await replyhandler.send_custom_message(sender_wa_number, receipt_msg, AUTH, GRAPH_URL)
+                await replyhandler.send_food_order_confirmation_with_cancel(
+                    sender_wa_number, receipt_msg, new_food_order.order_number, AUTH, GRAPH_URL
+                )
 
 
 
@@ -2550,6 +2470,14 @@ async def createAPIrequest(apirequest: apiRequestCreate, db: Annotated[AsyncSess
 
         if pending_food_order:
 
+            non_address_commands = {"cancel", "cancel order", "cancel my order", "stop", "hi", "hello", "hey", "menu", "help", "order food"}
+            incoming_text_clean = message.get("text", {}).get("body", "").strip().lower().strip(".,!?:;") if message["type"] == "text" else ""
+
+            if message["type"] == "text" and (incoming_text_clean in non_address_commands or incoming_text_clean.startswith("cancel ")):
+                pending_food_order = None
+
+        if pending_food_order:
+
             if message["type"] == "location":
 
                 loc = message.get("location", {})
@@ -2960,7 +2888,7 @@ async def createUser(name, wa_id, display_phone_number, phone_number_id, db: Asy
 
     clean_phone_id = str(phone_number_id) if phone_number_id else clean_wa_id
 
-    clean_address = address.strip() if address and len(address.strip()) >= 5 and address.strip().lower() not in ["customer address", "none", "null"] else None
+    clean_address = address.strip() if is_valid_delivery_address(address) else None
 
 
 
