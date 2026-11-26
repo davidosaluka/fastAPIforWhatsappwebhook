@@ -1358,7 +1358,7 @@ async def flow_endpoint(request: Request, db: AsyncSession = Depends(get_db)):
                     "screen": "CONFIRM_ADDRESS_SCREEN",
                     "data": {
                         "has_saved_address": False,
-                        "saved_address": "",
+                        "saved_address": "New address",
                         "saved_phone": saved_phone or sender_wa or "08000000000",
                         "address_display": "Enter your delivery address below.",
                         "use_previous": "no"

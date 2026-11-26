@@ -92,7 +92,7 @@ class TestFoodOrderCancelAndAIIntent(unittest.TestCase):
         self.assertEqual(cust_name, "Ayomide")
         self.assertEqual(saved_addr, "")
 
-        # Verify send_food_order_flow sends RECOMMEND when saved_addr is empty
+        # Verify send_food_order_flow sends CONFIRM_ADDRESS_SCREEN with has_saved_address=False when saved_addr is empty
         with patch(
             "routers.flow_endpoint.resolve_customer_details",
             new=AsyncMock(return_value=(True, "Ayomide", "", "2348147001660")),
@@ -103,8 +103,12 @@ class TestFoodOrderCancelAndAIIntent(unittest.TestCase):
             run_sync(
                 replyhandler.send_food_order_flow("2348147001660", "auth", "http://graph", db=db)
             )
-            self.assertEqual(mock_flow.call_args.kwargs["screen_name"], "RECOMMEND")
-            self.assertIsNone(mock_flow.call_args.kwargs["flow_data"])
+            self.assertEqual(mock_flow.call_args.kwargs["screen_name"], "CONFIRM_ADDRESS_SCREEN")
+            self.assertFalse(mock_flow.call_args.kwargs["flow_data"]["has_saved_address"])
+            self.assertEqual(mock_flow.call_args.kwargs["flow_data"]["use_previous"], "no")
+            self.assertFalse(
+                is_valid_delivery_address(mock_flow.call_args.kwargs["flow_data"]["saved_address"])
+            )
 
         # Verify send_food_order_flow sends CONFIRM_ADDRESS_SCREEN with has_saved_address=True when valid
         with patch(
@@ -373,6 +377,34 @@ class TestFoodOrderCancelAndAIIntent(unittest.TestCase):
                 "📝 _Note: Extra hot_",
             ],
         )
+
+    def test_10_generic_i_want_to_order_routes_by_state(self):
+        db = AsyncMock()
+        # Kogi user saying "I want to order" -> handle_food_order_request
+        with patch.object(replyhandler, "get_user_role", new=AsyncMock(return_value="customer")), \
+             patch.object(replyhandler, "get_user_state", new=AsyncMock(return_value="kogi")), \
+             patch.object(replyhandler, "handle_food_order_request", new=AsyncMock()) as mock_food, \
+             patch.object(replyhandler, "handle_package_order_request", new=AsyncMock()) as mock_pkg:
+            run_sync(
+                replyhandler.handle_text_message(
+                    "2348137683692", "I want to order", "Ayomide Victor", db, "auth", "http://graph"
+                )
+            )
+            mock_food.assert_awaited_once()
+            mock_pkg.assert_not_awaited()
+
+        # Lagos user saying "Hi, I would like to order" -> handle_package_order_request
+        with patch.object(replyhandler, "get_user_role", new=AsyncMock(return_value="customer")), \
+             patch.object(replyhandler, "get_user_state", new=AsyncMock(return_value="lagos")), \
+             patch.object(replyhandler, "handle_food_order_request", new=AsyncMock()) as mock_food, \
+             patch.object(replyhandler, "handle_package_order_request", new=AsyncMock()) as mock_pkg:
+            run_sync(
+                replyhandler.handle_text_message(
+                    "2348137683692", "Hi, I would like to order", "Ayomide Victor", db, "auth", "http://graph"
+                )
+            )
+            mock_pkg.assert_awaited_once()
+            mock_food.assert_not_awaited()
 
 
 if __name__ == "__main__":

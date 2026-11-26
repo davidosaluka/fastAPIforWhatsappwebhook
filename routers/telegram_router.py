@@ -720,10 +720,34 @@ async def handle_telegram_message(message: Dict[str, Any], db: AsyncSession):
         )
         return
 
-    # --- H3. RESTAURANT SALES REPORTS (/daily_sales, /weekly_sales) ---
+    # --- H3. RESTAURANT SALES REPORTS & HELP TUTORIAL (/help, /daily_sales, /weekly_sales) ---
     cmd_parts = text.strip().split(maxsplit=1)
     base_cmd = cmd_parts[0].split("@")[0].lower() if cmd_parts else ""
     cmd_arg = cmd_parts[1].strip() if len(cmd_parts) >= 2 else ""
+
+    if base_cmd in ("/help", "/tutorial", "/guide", "/commands"):
+        section = cmd_arg.lower() if cmd_arg else "all"
+        if not cmd_arg:
+            # Auto-detect if chat belongs specifically to a registered rider
+            r_check = await db.execute(
+                select(models.Riders).where(models.Riders.telegram_chat_id == chat_id)
+            )
+            rest_check = await db.execute(
+                select(models.Restaurants).where(models.Restaurants.telegram_chat_id == chat_id)
+            )
+            is_rest_chat = bool(rest_check.scalars().first() or str(chat_id) == str(os.getenv("TELEGRAM_RESTAURANT_CHAT_ID", "")).strip())
+            is_rider_chat = bool(r_check.scalars().first())
+            if is_rider_chat and not is_rest_chat:
+                section = "rider"
+
+        help_text, help_kb = build_telegram_help_payload(section)
+        await send_telegram_message(
+            chat_id=chat_id,
+            text=help_text,
+            parse_mode="Markdown",
+            reply_markup=help_kb,
+        )
+        return
 
     if base_cmd in ("/daily_sales", "/sales_today", "/daily_report"):
         target_date = None
@@ -1001,6 +1025,85 @@ async def handle_telegram_message(message: Dict[str, Any], db: AsyncSession):
             return
 
 
+def build_telegram_help_payload(section: str = "all") -> tuple[str, Dict[str, Any]]:
+    """Builds the step-by-step Telegram tutorial text and interactive tab keyboard."""
+    sec = (section or "all").strip().lower()
+
+    kitchen_block = (
+        "🍲 *RESTAURANT & KITCHEN TUTORIAL*\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "*1️⃣ Live Menu Stock Management*\n"
+        "• `/stock` *(or `/menu`)* — Opens the 1-tap button board to toggle items *In Stock ✅* or *Sold Out ❌* (syncs live to WhatsApp!).\n"
+        "• `/out <items>` — Mark items sold out by text, e.g. `/out moimoi, plantain, fried fish`.\n"
+        "• `/in <items>` — Restore items in stock, e.g. `/in plantain, moimoi` or `/in all`.\n\n"
+        "*2️⃣ Handling Incoming Food Orders*\n"
+        "• When an order arrives, tap *🍳 Accept & Start Cooking*.\n"
+        "• When the customer uploads a transfer receipt, verify your bank alert and tap *✅ Confirm Credited* (or *❌ Not Credited*).\n"
+        "• Once payment is confirmed, the rider gets the *🟢 Green Light* to pick up.\n"
+        "• Tap *🥡 Food is Packed & Ready* when packed, and *🤝 Handed Over to Rider* when collected.\n\n"
+        "*3️⃣ Sales Reports & Bank Setup*\n"
+        "• `/daily_sales` *(or `/daily_sales YYYY-MM-DD`)* — View today's or any date's full revenue & order breakdown.\n"
+        "• `/weekly_sales` *(or `/weekly_sales YYYY-MM-DD`)* — Get a 7-day summary + downloadable `.csv` spreadsheet.\n"
+        "• `/set_bank Bank | Acct No | Acct Name` — Update the bank details displayed on customer WhatsApp receipts."
+    )
+
+    rider_block = (
+        "🛵 *DISPATCH RIDER TUTORIAL*\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "*1️⃣ Linking Your Rider Account*\n"
+        "• `/start` — Tap *📱 Share Phone Number* to link your Telegram to your InTime rider profile.\n"
+        "• `/register_rider <phone> <Full Name>` — Register or link directly by phone number.\n"
+        "• `/unlink_rider` — Unlink your Telegram chat.\n\n"
+        "*2️⃣ Completing a Food Delivery (Step-by-Step)*\n"
+        "• *Step 1:* Tap *🛵 Accept Delivery* when a new dispatch alert arrives.\n"
+        "• *Step 2:* Stand by until you receive *🟢 GREEN LIGHT: PAYMENT CONFIRMED*.\n"
+        "• *Step 3:* Head to the restaurant and tap *📍 I Have Arrived at Kitchen*.\n"
+        "• *Step 4:* Check the vertical *📋 Meal Checklist*, collect the food, and tap *📦 Food Collected & On The Way* (this sends the customer their 5-digit verification code).\n"
+        "• *Step 5:* Upon reaching the customer, tap *📍 Arrived at Dropoff*.\n"
+        "• *Step 6:* Ask the customer for their *5-digit code* and type it right here (e.g. `48291` or `/code 48291`) to complete the delivery!"
+    )
+
+    admin_block = (
+        "🛠️ *ADMIN & SUPPORT COMMANDS*\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "• `/order_code` — List recent active orders, their statuses, 5-digit verification codes, and attempt counts.\n"
+        "• `/order_code <ORDER_NO>` — Look up or generate the 5-digit verification code for a specific order.\n"
+        "• `/unlock_code <ORDER_NO>` — Reset the `3/3` failed code verification lock so a rider can retry.\n"
+        "• `/link_restaurant <slug>` — Link the current Telegram group/chat to a restaurant (e.g. `/link_restaurant madam_g`).\n"
+        "• `/unlink_restaurant [slug]` — Unlink a restaurant from this Telegram chat.\n"
+        "• `/unlink_rider <phone>` — Unlink a rider's Telegram chat by phone number."
+    )
+
+    if sec in ("kitchen", "restaurant", "rest"):
+        body = f"📖 *InTime Telegram Bot Guide — Kitchen View*\n\n{kitchen_block}"
+    elif sec == "rider":
+        body = f"📖 *InTime Telegram Bot Guide — Rider View*\n\n{rider_block}"
+    elif sec in ("admin", "support"):
+        body = f"📖 *InTime Telegram Bot Guide — Admin & Support*\n\n{admin_block}"
+    else:
+        body = (
+            f"📖 *InTime Telegram Bot — Complete Tutorial & Command Guide* 🛵🍲\n\n"
+            f"{kitchen_block}\n\n"
+            f"{rider_block}\n\n"
+            f"{admin_block}\n\n"
+            f"💡 _Tap a button below to filter by role at any time:_"
+        )
+
+    keyboard = {
+        "inline_keyboard": [
+            [
+                {"text": "🍲 Kitchen Guide", "callback_data": "help_tab:kitchen"},
+                {"text": "🛵 Rider Guide", "callback_data": "help_tab:rider"},
+            ],
+            [
+                {"text": "🛠️ Admin & Codes", "callback_data": "help_tab:admin"},
+                {"text": "📖 Full Tutorial (All)", "callback_data": "help_tab:all"},
+            ],
+        ]
+    }
+    return body, keyboard
+
+
 async def _get_restaurant_by_callback(
     db: AsyncSession,
     rest_id_raw: str,
@@ -1030,6 +1133,20 @@ async def handle_telegram_callback(callback_query: Dict[str, Any], db: AsyncSess
     msg = callback_query.get("message", {})
     chat_id = msg.get("chat", {}).get("id")
     message_id = msg.get("message_id")
+
+    if data.startswith("help_tab:"):
+        sec = data.split(":", 1)[1].strip() if ":" in data else "all"
+        help_text, help_kb = build_telegram_help_payload(sec)
+        await answer_callback_query(cq_id, text=f"📖 Showing {sec.title()} Guide")
+        if chat_id and message_id:
+            await edit_telegram_message(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=help_text,
+                parse_mode="Markdown",
+                reply_markup=help_kb,
+            )
+        return
 
     if data.startswith("stock_toggle:"):
         parts = data.split(":", 2)

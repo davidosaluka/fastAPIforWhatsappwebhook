@@ -1010,8 +1010,14 @@ async def send_food_order_flow(sender_wa_number: str, auth: str, graph_url: str,
             "use_previous": "yes",
         }
     else:
-        target_screen = "RECOMMEND"
-        target_data = None
+        target_screen = "CONFIRM_ADDRESS_SCREEN"
+        target_data = {
+            "has_saved_address": False,
+            "saved_address": "New address",
+            "saved_phone": saved_phone or sender_wa_number or "08000000000",
+            "address_display": "Enter your delivery address below.",
+            "use_previous": "no",
+        }
 
     await send_custom_flow(
         wa_number=sender_wa_number,
@@ -1457,6 +1463,19 @@ async def send_custom_flow(wa_number, flow_token, message, header, flow_id, flow
 
         response = await client.post(graph_url, json=req_body, headers=headers)
         print("send_custom_flow response:", response.status_code, response.text)
+
+        # Safety fallback: if Meta rejects the initial navigate screen (#131009), retry with the allowed entry screen
+        if response.status_code == 400 and "Allowed screen name is:" in response.text:
+            match = re.search(r"Allowed screen name is:\s*([A-Za-z0-9_]+)", response.text)
+            if match:
+                allowed_screen = match.group(1).strip()
+                print(f"[FLOW RETRY] Retrying flow {flow_id} with allowed entry screen '{allowed_screen}'")
+                payload = {"screen": allowed_screen}
+                if flow_data is not None:
+                    payload["data"] = flow_data
+                req_body["interactive"]["action"]["parameters"]["flow_action_payload"] = payload
+                response = await client.post(graph_url, json=req_body, headers=headers)
+                print("send_custom_flow retry response:", response.status_code, response.text)
 
     return response
 
@@ -4960,6 +4979,36 @@ async def cancel_customer_order(
     return msg
 
 
+_working_groq_model: str | None = None
+_bad_groq_models: set[str] = set()
+
+
+def _get_sanitized_groq_api_key() -> str:
+    return (os.getenv("GROQ_API_KEY") or "").strip().strip('"').strip("'")
+
+
+def _get_groq_candidate_models() -> list[str]:
+    """Return candidate Groq models, prioritizing any configured GROQ_MODEL or previously working model."""
+    env_model = (os.getenv("GROQ_MODEL") or "").strip()
+    candidates = []
+    if _working_groq_model and _working_groq_model not in _bad_groq_models:
+        candidates.append(_working_groq_model)
+    if env_model and env_model not in candidates and env_model not in _bad_groq_models:
+        candidates.append(env_model)
+    for m in [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "openai/gpt-oss-20b",
+        "gemma2-9b-it",
+        "llama3-70b-8192",
+        "llama3-8b-8192",
+    ]:
+        if m not in candidates and m not in _bad_groq_models:
+            candidates.append(m)
+    return candidates
+
+
 def _fallback_classify_intent(message_text: str) -> str:
     """Deterministic fallback intent classifier when Groq is unavailable."""
     lower = (message_text or "").strip().lower()
@@ -4985,6 +5034,7 @@ async def classify_message_intent(
 ) -> str:
 
     """Classifies user intent semantically using Groq JSON mode with conversation & order context."""
+    global _working_groq_model
 
     history_block = ""
     if user_history:
@@ -5029,10 +5079,9 @@ async def classify_message_intent(
 
     allowed_intents = {"CREATE_ORDER", "ORDER_FOOD", "CANCEL_ORDER", "DELETE_ACCOUNT", "TRACK_ORDER", "MODIFY_ORDER", "SUPPORT", "GENERAL_CHAT"}
 
-    models_to_try = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
-
-    api_key = os.getenv("GROQ_API_KEY")
-    if not api_key:
+    api_key = _get_sanitized_groq_api_key()
+    models_to_try = _get_groq_candidate_models()
+    if not api_key or not models_to_try:
         return _fallback_classify_intent(message_text)
 
     messages_payload = [
@@ -5064,6 +5113,8 @@ async def classify_message_intent(
 
                 )
 
+                _working_groq_model = model_name
+
                 raw_content = response.choices[0].message.content.strip()
 
                 parsed = json.loads(raw_content)
@@ -5074,8 +5125,9 @@ async def classify_message_intent(
 
                     return intent
 
-            except Exception:
-
+            except Exception as model_err:
+                if "model_not_found" in str(model_err) or "404" in str(model_err):
+                    _bad_groq_models.add(model_name)
                 continue
 
     except Exception as e:
@@ -5193,6 +5245,23 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
         await handle_food_order_request(sender_wa_number, db, auth, graph_url)
 
+        return
+
+    # --- 0a1b. GENERIC ORDER TRIGGER (routes by user's saved state: Kogi -> Food, Lagos -> Package, unset -> Welcome Menu) ---
+    generic_order_triggers = [
+        "i want to order", "i would like to order", "i'd like to order", "id like to order",
+        "i will like to order", "i need to order", "want to order", "like to order",
+        "place an order", "place order", "make an order", "make order", "can i order",
+    ]
+    if lower_clean == "order" or any(trigger in lower_clean for trigger in generic_order_triggers):
+        add_user_chat_memory(sender_wa_number, "user", text_body)
+        user_state = await get_user_state(sender_wa_number, db)
+        if user_state == "kogi":
+            await handle_food_order_request(sender_wa_number, db, auth, graph_url)
+        elif user_state == "lagos":
+            await handle_package_order_request(sender_wa_number, db, auth, graph_url)
+        else:
+            await send_default_template(sender_wa_number, username, auth, graph_url)
         return
 
 
@@ -6000,41 +6069,46 @@ async def handle_text_message(sender_wa_number: str, text_body: str, username: s
 
 
 
-        groq_client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
-
-        models_to_try = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
-
-
+        api_key = _get_sanitized_groq_api_key()
+        models_to_try = _get_groq_candidate_models()
 
         ai_reply = None
 
-        for model_name in models_to_try:
+        if api_key and models_to_try:
+            groq_client = AsyncGroq(api_key=api_key)
 
-            try:
+            for model_name in models_to_try:
 
-                chat_completion = await groq_client.chat.completions.create(
+                try:
 
-                    messages=messages_payload,
+                    chat_completion = await groq_client.chat.completions.create(
 
-                    model=model_name,
+                        messages=messages_payload,
 
-                    max_tokens=200,
+                        model=model_name,
 
-                    timeout=5.0
+                        max_tokens=200,
 
-                )
+                        timeout=5.0
 
-                ai_reply = chat_completion.choices[0].message.content.strip()
+                    )
 
-                if ai_reply:
+                    global _working_groq_model
+                    _working_groq_model = model_name
 
-                    break
+                    ai_reply = chat_completion.choices[0].message.content.strip()
 
-            except Exception as inner_e:
+                    if ai_reply:
 
-                print(f"Groq conversational model {model_name} warning: {inner_e}")
+                        break
 
-                continue
+                except Exception as inner_e:
+
+                    print(f"Groq conversational model {model_name} warning: {inner_e}")
+                    if "model_not_found" in str(inner_e) or "404" in str(inner_e):
+                        _bad_groq_models.add(model_name)
+
+                    continue
 
 
 
